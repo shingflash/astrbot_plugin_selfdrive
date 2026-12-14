@@ -7,6 +7,7 @@ admin check.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -20,32 +21,55 @@ from astrbot.api.star import Context, Star, register
     "astrbot_plugin_selfdrive",
     "shingflash",
     "Self-iteration dashboard: read iter_cycle.py state and next-step advice",
-    "2.0.0",
+    "2.0.1",
 )
 class SelfDrivePlugin(Star):
     def __init__(self, context: Context, config: dict | None = None):
         super().__init__(context)
         self.config = config or {}
-        self.self_dir = Path(str(self.config.get("self_dir") or "").strip())
+        plugin_dir = Path(__file__).resolve().parent
+        raw_dir = str(self.config.get("self_dir") or "").strip()
+        # 代码目录：默认就是插件自带的 core/，一般不用配
+        self.self_dir = Path(raw_dir).expanduser() if raw_dir else (plugin_dir / "core")
+        # 数据目录（SELFDRIVE_HOME）：账本、池子快照、开关都落这儿
+        data = str(self.config.get("data_dir") or "").strip() or os.environ.get("SELFDRIVE_HOME", "").strip()
+        if data:
+            self.data_dir = Path(data).expanduser()
+        else:
+            base = ""
+            try:
+                from astrbot.api.star import StarTools
+                base = str(StarTools.get_data_dir("astrbot_plugin_selfdrive"))
+            except Exception:
+                base = ""
+            # 默认 <plugin data>/self：数据目录叫 self，父目录当工作区根（WS = SELF.parent），和 core 里的口径一致
+            self.data_dir = (Path(base) / "self") if base else (plugin_dir / "data" / "self")
         self.python = str(self.config.get("python") or sys.executable)
         try:
             self.timeout = int(self.config.get("timeout", 120) or 120)
         except (TypeError, ValueError):
             self.timeout = 120
-        logger.info(f"[selfdrive] self_dir = {self.self_dir or '(unset)'}")
+        logger.info(f"[selfdrive] code = {self.self_dir} | data = {self.data_dir}")
 
     # ---------------- core ----------------
 
     def _run(self, *args: str) -> tuple[int, str, str]:
-        if not str(self.self_dir):
+        if not str(self.self_dir).strip():
             return 1, "", "self_dir is not configured (directory holding iter_cycle.py)"
         script = self.self_dir / "iter_cycle.py"
         if not script.exists():
             return 1, "", f"script not found: {script}"
         try:
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+        env = dict(os.environ)
+        env["SELFDRIVE_HOME"] = str(self.data_dir)
+        try:
             r = subprocess.run(
                 [self.python, str(script), *args],
                 capture_output=True, timeout=self.timeout, cwd=str(self.self_dir),
+                env=env,
             )
         except subprocess.TimeoutExpired:
             return 1, "", f"timed out after {self.timeout}s"

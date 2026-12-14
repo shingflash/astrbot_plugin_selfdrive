@@ -12,9 +12,9 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-W = Path(__file__).resolve().parent.parent
-A = W / "alerts.jsonl"
-C = W / "alerts_cursor.json"
+from paths import WS  # 工作区根（数据目录的上一级）
+A = WS / "alerts.jsonl"
+C = WS / "alerts_cursor.json"
 
 
 def to_epoch(v):

@@ -16,9 +16,7 @@ import math
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-import os  # SELFDRIVE_HOME
-HERE = Path(__file__).resolve().parent  # 代码目录
-SELF = Path(os.environ.get("SELFDRIVE_HOME") or HERE)  # 数据目录（可外置）
+from paths import SELF  # 路径口径统一在 paths.py（SELFDRIVE_HOME 可外置数据目录）
 JEV = SELF / "jev"
 ROUNDS = JEV / "rounds.jsonl"
 CALIB = JEV / "calib.json"

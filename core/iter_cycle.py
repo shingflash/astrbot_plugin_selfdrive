@@ -25,8 +25,7 @@ import time
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent  # 代码目录
-SELF = Path(os.environ.get("SELFDRIVE_HOME") or HERE)  # 数据目录（可外置）
+from paths import SELF, HERE  # SELF=数据目录（SELFDRIVE_HOME 可外置），HERE=代码目录
 BASE = SELF.parent
 CST = timezone(timedelta(hours=8))
 
@@ -276,16 +275,72 @@ def _port_alive(host: str, port: int, tries: int = 2, timeout: float = 1.2) -> b
     return False
 
 
+PROBE_CACHE = SELF / "probe_cache.json"
+PROBE_CACHE_TTL_S = 60.0
+
+
+def _probe_cached(key: str) -> dict:
+    """跨进程端口探测缓存：一轮被拆成 round-start/commit/round-end 三个进程，
+    每个都探一遍同一个端口是白花时间。60 秒内复用同一份结果。
+    只缓存「端口探活」，绝不缓存余额 —— 结账靠 round-start/round-end 的余额差值，
+    缓存余额会把一轮的花费算成 0（真花了钱却不扣账）。"""
+    if os.getenv("ITER_NO_PROBE_CACHE"):
+        return {}
+    try:
+        doc = read_json(PROBE_CACHE, {}) or {}
+    except Exception:
+        return {}
+    cell = (doc.get("probes") or {}).get(key) or {}
+    try:
+        age = time.time() - float(cell.get("t") or 0)
+    except Exception:
+        return {}
+    if 0 <= age <= PROBE_CACHE_TTL_S:
+        return cell
+    return {}
+
+
+def _probe_store(key: str, val: float) -> None:
+    if os.getenv("ITER_NO_PROBE_CACHE"):
+        return
+    try:
+        doc = read_json(PROBE_CACHE, {}) or {}
+        probes = doc.setdefault("probes", {})
+        probes[key] = {"t": time.time(), "v": round(float(val), 4)}
+        tmp = PROBE_CACHE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, PROBE_CACHE)
+    except Exception:
+        pass
+
+
 def probe_ports(targets=PROBE_PORTS) -> float:
     """进程健康：端口连续探测都失败才计事故，返回 0~1 的坏度。"""
+    key = ",".join(f"{h}:{p}" for h, p in targets)
+    hit = _probe_cached(key)
+    if hit:
+        return float(hit.get("v") or 0.0)
     down = 0
     for host, port in targets:
         if not _port_alive(host, int(port)):
             down += 1
-    return min(1.0, down / max(1, len(targets)))
+    val = min(1.0, down / max(1, len(targets)))
+    _probe_store(key, val)
+    return val
 
 
 SIGNAL_MAX_AGE_H = 24.0
+STALE_HOLD_H = 6.0   # 过期后再保底 6 小时，之后照常 0.5/h 往下走（不许永远冻在高位）
+
+
+def _signals_age_h(ext: dict) -> float:
+    """距离 _collected_at 多少小时；没时间戳或读不出来返回 inf（等于「不知道多久」）。"""
+    ts = str(ext.get("_collected_at") or "")[:19]
+    try:
+        dt = datetime.strptime(ts, "%Y-%m-%d %H:%M:%S").replace(tzinfo=CST)
+    except Exception:
+        return float("inf")
+    return max(0.0, (now() - dt).total_seconds() / 3600)
 
 
 def _signals_fresh(ext: dict) -> bool:
@@ -333,9 +388,14 @@ def compute_pain(decay_per_hour: float = 0.5) -> tuple[float, dict]:
     if ext and not fresh:
         meta["stale"] = 1
         if _on("signal.stale_block") and isinstance(h.get("pain"), (int, float)):
-            # 闭环：信号过期就不许拿旧数据把痛感打折，按上一轮记的值垫底
-            pain = max(pain, float(h["pain"]))
-            meta["stale_blocked"] = round(float(h["pain"]), 1)
+            # 闭环：信号过期就不许拿旧数据把痛感打折，按上一轮记的值垫底；
+            # 但过期太久（超 SIGNAL_MAX_AGE_H + STALE_HOLD_H）就照常衰减，免得一直盲下去把段位永久冻在高位。
+            over_h = _signals_age_h(ext) - SIGNAL_MAX_AGE_H
+            hold_h = max(0.0, over_h - STALE_HOLD_H)
+            floor = float(h["pain"]) - decay_per_hour * hold_h
+            if floor > pain:
+                pain = floor
+                meta["stale_blocked"] = round(floor, 1)
     if not _on("signal.pain"):
         meta["pain_off"] = round(pain, 1)
         pain = 0.0
@@ -376,17 +436,12 @@ def level_of(pain: float, th: dict | None = None) -> str:
 
 
 def _ledger():
-    """余额接入是私货位（见 local/README.md）。
-
-    自己实现一个 ledger.py（放 SELFDRIVE_HOME 或 core/），提供
-    snapshot() -> {"balance": float, "cost_today": float}。没实现就抛，调用方按"查不到"处理。
-    """
     if str(SELF) not in sys.path:
         sys.path.insert(0, str(SELF))
     try:
-        import ledger as _l  # 自己实现的余额适配器
+        import ledger as _l  # 余额适配器：在 SELFDRIVE_HOME 下放 ledger.py（接口见 local/ledger.example.py）
     except ImportError as e:
-        raise ImportError("缺 ledger 适配器：在 SELFDRIVE_HOME 下实现 snapshot()") from e
+        raise ImportError("缺 ledger 适配器：在 SELFDRIVE_HOME 下放 ledger.py（见 local/ledger.example.py）") from e
     return _l
 
 
@@ -397,9 +452,9 @@ def read_budget() -> dict:
 
 
 def read_balance_rmb() -> float | None:
-    """读余额：先环境变量 BIO_BALANCE_RMB，再问适配器，最后读快照文件。
+    """读 DSH 账本（~/.dsh/.dshw-usage.json），口径照 accounting.mjs，不用开客户端。
 
-    余额一律走本位币（人民币），不做汇率折算。
+    余额一律走账本本位币（人民币），不做汇率折算。
     """
     env = os.getenv("BIO_BALANCE_RMB")
     if env:
@@ -422,7 +477,8 @@ def read_balance_rmb() -> float | None:
 def burn_signal() -> float:
     """今日已观测消费 / 近几日日均：等于日均记 0，超 3 倍记满。"""
     try:
-        _, _, ratio = _ledger().burn_ratio()
+        _br = _ledger().burn_ratio()
+        ratio = float(_br[2] if isinstance(_br, (tuple, list)) else _br)
     except Exception:
         return 0.0
     if ratio <= 1:
@@ -774,6 +830,29 @@ def round_start(label: str = "") -> dict:
     return {"ok": True, **mark, "wallet": wallet_state()[1], "orphaned_prev": orphaned_prev}
 
 
+def _score_gate_check(decision: dict | None) -> dict:
+    """exec.score_gate 的实现：结账前先给本轮决策评分（先评后结）。
+
+    口径（2026-12-12 定）：不设分数门槛 —— 机械层封顶 92，拿分数当闸门只会
+    误伤正常动作。闸门只问一件事：「这一步能不能算出分」。
+      · 没有决策文件（脚本直跑、空转轮）→ 放行，不算失败，别把账卡死；
+      · 评分函数抛错 / 没返回分数 → 不放行，本轮不结账，修好可重跑；
+      · 算出分数 → 放行，分数记进 mark 备查。
+    """
+    if not decision:
+        return {"ok": True, "score": None, "why": "无决策文件，放行"}
+    try:
+        import score_judge as _sj
+        res = _sj.score_decision(decision)
+    except Exception as e:
+        return {"ok": False, "score": None,
+                "why": f"评分异常 {type(e).__name__}: {e}"[:120]}
+    sc = res.get("score") if isinstance(res, dict) else None
+    if not isinstance(sc, (int, float)):
+        return {"ok": False, "score": None, "why": "评分没返回分数"}
+    return {"ok": True, "score": round(float(sc), 1), "why": "已评分"}
+
+
 def round_end(charge: bool = True) -> dict:
     """一轮结束：结账这一轮的花费，从工资钱包扣。
 
@@ -790,6 +869,13 @@ def round_end(charge: bool = True) -> dict:
         return {"ok": False, "reason": "没有轮次标记，先跑 --round-start"}
     if mark.get("settled"):
         return {"ok": False, "reason": "这一轮已经结过账", "settled_at": mark.get("settled_at")}
+    if _on("exec.score_gate"):
+        _gate_res = _score_gate_check(_latest_pick())
+        if not _gate_res.get("ok"):
+            # 先评后结：评不出来就不结账，钱先不扣，标记留着可以重跑 round-end
+            return {"ok": False, "score_gate": _gate_res,
+                    "reason": "score_gate 未过：%s（先评后结，本轮不结账）" % _gate_res.get("why")}
+        mark["score_gate"] = _gate_res
     start_bal = mark.get("balance")
     end_snap = {}
     try:
@@ -1152,18 +1238,21 @@ def consumed_curiosity_ids(limit_files: int = CURIOSITY_SCAN_FILES) -> set:
     轮询靠它：吃过的跳过、顺位往下，全池吃完才换下一轮。
     只看 iter_out 的决策 JSON —— decisions 列表只留最近 15 条，不够用。"""
     d = SELF / "iter_out"
-    if not d.exists():
-        return set()
     ids: set[str] = set()
-    for f in sorted(d.glob("decision_*.json"))[-limit_files:]:
-        try:
-            j = json.loads(f.read_text(encoding="utf-8-sig"))
-        except Exception:
-            continue
-        p = j.get("pick") or {}
-        if p.get("kind") == "curiosity" and p.get("id"):
-            ids.add(str(p["id"]))
-    return ids
+    if d.exists():
+        for f in sorted(d.glob("decision_*.json"))[-limit_files:]:
+            try:
+                j = json.loads(f.read_text(encoding="utf-8-sig"))
+            except Exception:
+                continue
+            p = j.get("pick") or {}
+            # 2026-12-14 03:35：灵感条目（kind=inspiration）同样是一次性的，
+            # 只认 curiosity 会让派过的灵感反复回池（insp_96233aa1 派了两次）。
+            if p.get("kind") in ("curiosity", "inspiration") and p.get("id"):
+                ids.add(str(p["id"]))
+    # 冷存也要算吃过：housekeep slim 会把老 decision 挪进 self/.cold/*.zip，
+    # 只扫线上文件会让 300 多轮前吃过的好奇复活（2026-12-09 07:40 修）。
+    return ids | _consumed_from_cold(("curiosity", "inspiration"))
 
 
 def consumed_curiosity_topics(limit_files: int = CURIOSITY_SCAN_FILES) -> set:
@@ -1192,6 +1281,35 @@ def consumed_curiosity_topics(limit_files: int = CURIOSITY_SCAN_FILES) -> set:
 INTROSPECT_SCAN_FILES = 400
 
 
+def _consumed_from_cold(kinds: tuple) -> set:
+    """冷存里的历史决策也要算「吃过」。
+
+    housekeep slim 会把老 decision 挪进 self/.cold/*.zip，2026-12-09 05:35 时线上只剩
+    42 个文件而账本 338 轮：12 轮前派过、早已做完的 ins_7c13393e 于是又被推回池子。
+    """
+    import zipfile
+
+    ids: set[str] = set()
+    for zp in sorted((SELF / ".cold").glob("*.zip")):
+        try:
+            with zipfile.ZipFile(zp) as z:
+                for name in z.namelist():
+                    if not name.endswith(".json") or "decision_" not in name:
+                        continue
+                    try:
+                        j = json.loads(z.read(name).decode("utf-8-sig"))
+                    except Exception:
+                        continue
+                    if not isinstance(j, dict):
+                        continue
+                    p = j.get("pick") or {}
+                    if p.get("kind") in kinds and p.get("id"):
+                        ids.add(str(p["id"]))
+        except Exception:
+            continue
+    return ids
+
+
 def consumed_introspect_ids(limit_files: int = INTROSPECT_SCAN_FILES) -> set:
     """扫历史决策，收集已经派过的自省条目（ins_ 开头）。
 
@@ -1209,7 +1327,7 @@ def consumed_introspect_ids(limit_files: int = INTROSPECT_SCAN_FILES) -> set:
         p = j.get("pick") or {}
         if p.get("kind") == "introspect" and p.get("id"):
             ids.add(str(p["id"]))
-    return ids
+    return ids | _consumed_from_cold(("introspect",))
 
 
 def load_introspect_items() -> list:
@@ -1223,14 +1341,18 @@ def load_introspect_items() -> list:
     except Exception:
         return []
     eaten = consumed_introspect_ids()
-    return [g for g in (items or []) if str(g.get("id")) not in eaten]
+    # meta（假开关/断链）不吃「已派过」这一套：introspect.build() 只在开关还没修好时才吐出它们，
+    # 一旦被 eaten 过滤掉就再也不会回来，和 build() 里「修好之前每轮都在候选里」的保底互相打脸。
+    # 2026-12-09 05:35 补冷存 id 时才发现：stale_block / score_gate 两个还关着的开关就这么掉了。
+    return [g for g in (items or [])
+            if str(g.get("src", "")).startswith("meta:") or str(g.get("id")) not in eaten]
 
 
 def consumed_optimize_ids(limit_files: int = INTROSPECT_SCAN_FILES) -> set:
     """已经派过的优化条目（opt_/meta_ 开头，id 是源+标题的稳定哈希）。"""
     d = SELF / "iter_out"
     if not d.exists():
-        return set()
+        return _consumed_from_cold(("optimize", "meta"))
     ids: set[str] = set()
     for f in sorted(d.glob("*.json"))[-limit_files:]:
         try:
@@ -1243,7 +1365,7 @@ def consumed_optimize_ids(limit_files: int = INTROSPECT_SCAN_FILES) -> set:
         gid = str(p.get("id") or "")
         if p.get("kind") in ("optimize", "meta") and gid:
             ids.add(gid)
-    return ids
+    return ids | _consumed_from_cold(("optimize", "meta"))
 
 
 def load_optimize_items() -> list:
@@ -1334,7 +1456,12 @@ def refill_pools(goals: list) -> tuple[list, dict]:
         try:
             import inspiration as _insp
             _insp.make()
-            _take(load_curiosity(), "inspiration", "inspiration.make")
+            # 2026-12-14 06:35：跟 curiosity 一样排除已吃过的一次性条目。
+            # 不然上一步 _fresh_cur 刚把派过的灵感滤掉，这一步又原样塞回来
+            # （insp_96233aa1 就是这样在 12-13 04:35 之后又被派了第三次）。
+            _eaten = consumed_curiosity_ids()
+            _take([g for g in load_curiosity() if str(g.get("id")) not in _eaten],
+                  "inspiration", "inspiration.make")
         except Exception as e:
             notes.append(f"inspiration!{type(e).__name__}")
     if _pool_count(goals, "introspect") < POOL_MIN_PER_RUN and _on("pool.introspect"):
@@ -1645,7 +1772,11 @@ def pick(goals: list, lv: str, gate_state: str, idle_h: float,
             continue
         # 攒钱专用目标不按成本惩罚 —— 攒够了就是要干这件事，否则永远打不过零成本小活
         w_cost = 1.0 if g.get("need_savings") else 5.0
-        score = float(g.get("priority", 5)) * 10 - cost * w_cost
+        try:  # priority 缺字段/None/非数字都不许把整轮 pick 打崩，一律退默认 5
+            _pri = float(g.get("priority"))
+        except (TypeError, ValueError):
+            _pri = 5.0
+        score = _pri * 10 - cost * w_cost
         if g.get("kind") == "meta":
             score -= 8  # 改自己让位于止血动作，但价值层会把它拉回到验证之前
         score += value_bonus(g.get("kind"))  # 台账实测均分优先，样本不足退 VALUE_BONUS 先验
@@ -1709,7 +1840,7 @@ def pick(goals: list, lv: str, gate_state: str, idle_h: float,
                 score += min(STALE_CAP, STALE_STEP * stale)  # 久没被选过就冒泡上浮
         if not _on("pick.score"):
             # 打分关掉只留「优先级 - 成本」，其余调序一律不做
-            score = float(g.get("priority", 5)) * 10 - cost * w_cost
+            score = _pri * 10 - cost * w_cost
         pool.append((score, g))
     if not pool and _frz_skip:
         # 收口期池子里全是新选题：宁可退回也不空转停机（方向脑不该造成停摆）
@@ -1794,7 +1925,7 @@ def main() -> int:
     ap.add_argument("--commit", action="store_true", help="写文件并追加 log.md")
     ap.add_argument("--json", action="store_true", help="只输出 JSON")
     ap.add_argument("--round-start", default=None, metavar="LABEL",
-                    help="一轮 agent 唤醒开始：记下上游真实余额")
+                    help="一轮 agent 唤醒开始：记下 DSH 真实余额")
     ap.add_argument("--round-end", action="store_true",
                     help="一轮结束：余额差值扣进工资钱包")
     ap.add_argument("--no-charge", action="store_true",
@@ -1808,6 +1939,10 @@ def main() -> int:
     ap.add_argument("--rotation", action="store_true", help="看八池轮次到哪了")
     ap.add_argument("--rotation-reset", action="store_true", help="强制开新一轮（used 清空）")
     args = ap.parse_args()
+    _real_stdout = sys.stdout
+    if args.json and not (args.round_start is not None or args.round_end):
+        # --json 要求机器可读：池子填充时子模块的进度打印改走 stderr，别污染 stdout
+        sys.stdout = sys.stderr
 
     if args.show and args.commit:
         ap.error("--show 只看、--commit 落账，两个不能一起用")
@@ -2108,7 +2243,7 @@ def main() -> int:
     }
 
     if args.json:
-        print(json.dumps(decision, ensure_ascii=False, indent=2))
+        print(json.dumps(decision, ensure_ascii=False, indent=2), file=_real_stdout)
     else:
         print(f"[{decision['ts']}] pain={pain} 段位={lv} 闲置={decision['idle_hours']}h "
               f"账本余额={balance}rmb 闸门={g_state}")

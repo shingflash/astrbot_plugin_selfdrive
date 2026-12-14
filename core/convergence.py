@@ -19,11 +19,11 @@ from __future__ import annotations
 import json
 import sys
 from datetime import datetime, timedelta
+
+from rounds_cache import rows as _rounds_rows  # rounds.jsonl 一圈只解析一次（2.0.1）
 from pathlib import Path
 
-import os  # SELFDRIVE_HOME
-HERE = Path(__file__).resolve().parent  # 代码目录
-SELF = Path(os.environ.get("SELFDRIVE_HOME") or HERE)  # 数据目录（可外置）
+from paths import SELF  # 路径口径统一在 paths.py（SELFDRIVE_HOME 可外置数据目录）
 ROUNDS = SELF / "jev" / "rounds.jsonl"
 DECISIONS = SELF / "decisions.jsonl"
 
@@ -45,26 +45,10 @@ SAME_ID_STEP = -12.0
 SAME_ID_CAP = -24.0
 STOP_STREAK = 5
 
-_CACHE: dict = {"mtime": None, "rows": []}
-
-
 def _load_rounds() -> list[dict]:
-    try:
-        m = ROUNDS.stat().st_mtime
-    except OSError:
-        return []
-    if _CACHE["mtime"] == m:
-        return _CACHE["rows"]
-    rows: list[dict] = []
-    try:
-        for line in ROUNDS.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if line:
-                rows.append(json.loads(line))
-    except Exception:
-        rows = []
-    _CACHE.update({"mtime": m, "rows": rows})
-    return rows
+    """整份 rounds.jsonl 的行。解析结果经 rounds_cache 与 fatigue / archive_pool 共用：
+    一份文件一圈只解析一次（2.0.1）。读不了返回空表。"""
+    return _rounds_rows(ROUNDS)
 
 
 def _y(r: dict) -> float | None:
@@ -91,11 +75,20 @@ def _kind(r: dict) -> str:
     return str(_chosen(r).get("kind") or "unknown")
 
 
+_TS_MEMO: dict = {}   # 同一个 ts 字符串一轮只解析一次（2.0.1）
+
+
 def _ts(r: dict) -> datetime | None:
+    s = str(r.get("ts"))
+    if s in _TS_MEMO:
+        return _TS_MEMO[s]
     try:
-        return datetime.strptime(str(r.get("ts")), "%Y-%m-%d %H:%M:%S")
+        d = datetime.strptime(s, "%Y-%m-%d %H:%M:%S")
     except Exception:
-        return None
+        d = None
+    if len(_TS_MEMO) < 8192:
+        _TS_MEMO[s] = d
+    return d
 
 
 def _high_p(r: dict) -> bool:

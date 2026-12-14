@@ -38,8 +38,7 @@ try:                                    # Windows 控制台默认 GBK，中文�
 except Exception:
     pass
 
-HERE = Path(__file__).resolve().parent  # 代码目录
-SELF = Path(os.environ.get("SELFDRIVE_HOME") or HERE)  # 数据目录（可外置）
+from paths import SELF  # 路径口径统一在 paths.py（SELFDRIVE_HOME 可外置数据目录）
 POOL = SELF / "goals_practice.json"          # 独立第 7 池（2026-11-17）
 LIB = SELF / "practice" / "practice_lib.json"
 LOG = SELF / "practice" / "log.md"
@@ -62,11 +61,11 @@ def now_str() -> str:
 
 def load_lib() -> dict:
     if not LIB.exists():
-        # 公开版：冷库是私货位（自己累积的练习记录），没有就按空表跑，不拦整轮
-        return {"tasks": [], "count": 0, "updated_at": None}
+        # 用普通异常：作为库被 iter_cycle.fill() 调用时，SystemExit 会直接打穿主循环
+        raise FileNotFoundError(f"冷库不存在：{LIB}")
     d = json.loads(LIB.read_text(encoding="utf-8-sig"))
     if not isinstance(d.get("tasks"), list):
-        raise SystemExit("冷库格式不对：缺 tasks")
+        raise ValueError("冷库格式不对：缺 tasks")
     return d
 
 

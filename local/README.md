@@ -19,3 +19,13 @@
 | `jev/ledger.jsonl` | `jev_ledger` | 打分台账，一行一条：`{ts, pool, kind, title, score, by}` |
 
 每个 `.example` 都是能直接改名用的最小样例（记得把值换成你自己的）。
+
+## 可选适配器
+
+| 文件 | 说明 |
+|---|---|
+| `ledger.py` | 余额适配器，样例见 `ledger.example.py`。不放也行，余额按 unknown 处理 |
+| `tools/fullscripts_db.py` | 维护池的内容寻址库（`maintain_audit` 用）。没有就降级，不会拦整轮 |
+
+课程表格式见 `curriculum.json.example`；插件形态下，数据默认落在 AstrBot 的 plugin_data 目录下的 `self/`
+（`data/plugin_data/astrbot_plugin_selfdrive/self/`，它的上一级当工作区根），也可以配 `data_dir` 或环境变量 `SELFDRIVE_HOME`。

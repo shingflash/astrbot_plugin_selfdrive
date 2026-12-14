@@ -22,9 +22,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-import os  # SELFDRIVE_HOME
-HERE = Path(__file__).resolve().parent  # 代码目录
-SELF = Path(os.environ.get("SELFDRIVE_HOME") or HERE)  # 数据目录（可外置）
+from paths import SELF  # 路径口径统一在 paths.py（SELFDRIVE_HOME 可外置数据目录）
 ROOT = SELF.parent
 LIB = SELF / "hardware" / "ape_videos.json"
 POOL = SELF / "goals_curiosity.json"
@@ -59,7 +57,8 @@ def consumed_ids() -> set:
 
 def load_lib() -> dict:
     if not LIB.exists():
-        raise SystemExit(f"冷库不存在：{LIB}（先跑抓取脚本）")
+        # 用普通异常：SystemExit 会打穿调用方（iter_cycle 的 except Exception 兜不住）
+        raise FileNotFoundError(f"冷库不存在：{LIB}（先跑抓取脚本）")
     return json.loads(LIB.read_text(encoding="utf-8-sig"))
 
 

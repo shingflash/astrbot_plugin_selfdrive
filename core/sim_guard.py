@@ -17,8 +17,8 @@ from pathlib import Path
 
 import convergence as C
 
-HERE = Path(__file__).resolve().parent
-ROUNDS = HERE / "jev" / "rounds.jsonl"
+from paths import SELF
+ROUNDS = SELF / "jev" / "rounds.jsonl"
 
 
 def load_tail(n: int) -> list[dict]:

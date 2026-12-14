@@ -5,15 +5,15 @@
   majors_benke.json     本科 883 种 / 93 专业类 / 13 门类（《本科专业目录（2026年）》）
   majors_zhijiao.json   高职专科 725 + 职业本科 247 + 中职 358（《职业教育专业目录（2021年）》+增补）
   units_yjs.json        研究生 117 一级学科 + 专业学位类别（《研究生教育学科专业目录（2022年）》）
-本模块只做「读 + 归类 + 跟课程表对接」，不生成课程；课程仍在 curriculum_full.py。
+本模块只做「读 + 归类 + 跟课程表对接」，不生成课程；课程仍在 local/curriculum.json。
 """
 from __future__ import annotations
 
 import json
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
-DATA = HERE / "data"
+from paths import SELF
+DATA = SELF / "data"
 
 
 def _load(name: str):
@@ -67,7 +67,7 @@ def _norm(s: str) -> str:
 
 def course_key(cls: str, menlei: str) -> list[str]:
     """专业类映射到课程块 key（层次·门类·专业类）；同名类按门类区分。"""
-    import curriculum as cf  # 公开版：课程表是平铺的 curriculum.py
+    import curriculum as cf
 
     want = _norm(cls)
     hits = []
@@ -85,7 +85,7 @@ def course_key(cls: str, menlei: str) -> list[str]:
 
 def coverage(level: str = "本科") -> dict:
     """这个层次里，有多少专业类已经挂上了课程。"""
-    import curriculum as cf  # 公开版：课程表是平铺的 curriculum.py
+    import curriculum as cf
 
     cls_map = classes_of(level)
     total_cls = sum(len(d) for d in cls_map.values())

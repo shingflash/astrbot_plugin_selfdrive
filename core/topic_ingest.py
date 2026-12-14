@@ -20,9 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 
-import os  # SELFDRIVE_HOME
-HERE = Path(__file__).resolve().parent  # 代码目录
-SELF = Path(os.environ.get("SELFDRIVE_HOME") or HERE)  # 数据目录（可外置）
+from paths import SELF  # 路径口径统一在 paths.py（SELFDRIVE_HOME 可外置数据目录）
 if str(SELF) not in sys.path:
     sys.path.insert(0, str(SELF))
 
@@ -63,6 +61,10 @@ EXTRA = [
     # HackerNews：firebase 接口返回裸 id 数组解析不了，ycombinator.com/rss 国内超时，
     # 用 hnrss 镜像（带标题，实测稳）
     ("HackerNews", "tech", "https://hnrss.org/frontpage", 10),
+    # 课程/讲义固定源（2026-12-06 补）：MIT OCW / edX / ClassCentral / OpenLearn 全部
+    # 404 或 403，实测只有这两个能直连且 parse_feed 能解出标题
+    ("Coursera Blog", "learn", "https://blog.coursera.org/feed/", 8),
+    ("MIT News 教育", "learn", "https://news.mit.edu/rss/topic/education", 6),
 ]
 
 

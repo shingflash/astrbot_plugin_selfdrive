@@ -20,6 +20,7 @@ kind=optimize 与 kind=meta 同归 optimize 池。
 from __future__ import annotations
 
 import ast
+import difflib
 import hashlib
 import json
 import re
@@ -27,15 +28,15 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
-WS = HERE.parent
-OUT = HERE / "goals_optimize.json"
+from paths import HERE, SELF, WS  # HERE=代码目录（扫源码），SELF=数据目录
+OUT = SELF / "goals_optimize.json"
 CST = timezone(timedelta(hours=8))
 TTL_H = 6.0
 MAX_ITEMS = 8
 
 SCAN_DIRS = [HERE, WS / "tools"]
 BIG_FUNC_LINES = 100     # 超过这么多行的函数算「没拆到最小单元」
+DUP_SIM_MIN = 0.62      # 同名函数体相似度门槛：低于此值视为同名不同义，不算重复
 IO_HINT = re.compile(r"(read|write|load|save|dump|fetch|http|request|sql|open|poll)", re.I)
 GENERIC = {"main", "__init__", "run", "setup", "load", "save", "loads", "dumps",
            "get", "set", "check", "build", "make", "test", "read", "write", "walk"}
@@ -213,14 +214,48 @@ def add_big_func(scan: list[dict], chain: str) -> list[dict]:
 
 
 # ---------------------------------------------------------------- 减法
+def _body(p: dict, f: dict) -> str:
+    """从扫描时留存的整份源码里切出这个函数的原文，用于相似度比对。"""
+    try:
+        lines = p["src"].splitlines()
+        return "\n".join(lines[max(0, f["line"] - 1): f["end"]])
+    except Exception:
+        return ""
+
+
+def _sim_groups(bodies: list[str]) -> list[list[int]]:
+    """把函数体两两相似度 >= DUP_SIM_MIN 的连成一组（并查集），返回各组下标。"""
+    n = len(bodies)
+    parent = list(range(n))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for i in range(n):
+        for j in range(i + 1, n):
+            if not bodies[i] or not bodies[j]:
+                continue
+            if difflib.SequenceMatcher(None, bodies[i], bodies[j]).ratio() >= DUP_SIM_MIN:
+                ri, rj = find(i), find(j)
+                if ri != rj:
+                    parent[ri] = rj
+    groups: dict[int, list[int]] = {}
+    for i in range(n):
+        groups.setdefault(find(i), []).append(i)
+    return list(groups.values())
+
+
 def sub_dup_defs(scan: list[dict], core: set) -> list[dict]:
     """同名函数在多文件各写一份：能不能复用。核心模块不参与。"""
-    where: dict[str, list[tuple[str, dict]]] = {}
+    where: dict[str, list[tuple[str, dict, dict]]] = {}
     for p in scan:
         for f in p["funcs"]:
             if f["is_test"] or f["name"] in GENERIC or len(f["name"]) <= 2:
                 continue
-            where.setdefault(f["name"], []).append((p["path"].name, f))
+            where.setdefault(f["name"], []).append((p["path"].name, f, p))
     out = []
     for name, hits in where.items():
         files = {h[0] for h in hits}
@@ -228,6 +263,17 @@ def sub_dup_defs(scan: list[dict], core: set) -> list[dict]:
             continue
         if files & core:
             continue          # 命中核心模块：不许合并，核心实现保持原样
+        # 只同名不算重复：先按函数体相似度聚类，只报互相像的那一簇
+        # （2026-12-07 教训：archive_ref.fetch 抓网页、bili_series_sub2/3.fetch 抓字幕，
+        #   同名却只有 0.058 相似度，旧判据只看名字+行数，白报一条“3 个文件各写一份”）
+        groups = _sim_groups([_body(h[2], h[1]) for h in hits])
+        if groups:
+            keep = max(groups, key=len)
+            if len({hits[i][0] for i in keep}) >= 2:
+                hits = [hits[i] for i in keep]
+            else:
+                continue
+        files = {h[0] for h in hits}
         total = sum(h[1]["size"] for h in hits)
         if total < 12:
             continue
@@ -237,7 +283,7 @@ def sub_dup_defs(scan: list[dict], core: set) -> list[dict]:
         if max(sizes) > 3 * min(sizes) or max(args) - min(args) > 2:
             continue
         io = "io" if IO_HINT.search(name) else ""
-        locs = "、".join(f"{fn}:{f['line']}" for fn, f in hits[:4])
+        locs = "、".join(f"{fn}:{f['line']}" for fn, f, _p in hits[:4])
         s = _score("file", False, bool(hits[0][1]["doc"]), False, 0.15)
         out.append(_mk(
             f"dup:{name}",

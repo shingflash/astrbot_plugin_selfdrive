@@ -23,17 +23,19 @@ import json
 import os
 import sys
 
-SELF = os.path.dirname(os.path.abspath(__file__))
+from paths import SELF  # 数据目录（SELFDRIVE_HOME 可外置）；switches.json 跟数据走
 FILE = os.path.join(SELF, "switches.json")
 
-# 默认值：只有两个「加了行为会变」的项默认关，其余保持现状
+# 默认值：六条链的子项现在全部默认开。
+# score_gate 2026-12-12 接上实现后默认开：它只在评分算不出来时拒绝结账，正常轮零副作用。
+# stale_block 2026-12-14 接上（过期后 6h 保底 + 之后照常衰减），不再留假开关。
 CHAINS = {
     "signal": {
         "title": "信号链 采信号→pain→段位",
         "subs": {
             "collect": ("采 bio_signals 入 pain", True),
             "pain": ("pain 参与段位判定", True),
-            "stale_block": ("bio 过期时按保守值记 pain（不降级为 0）", False),
+            "stale_block": ("bio 过期时按保守值记 pain（不降级为 0）", True),
         },
     },
     "money": {
@@ -76,7 +78,7 @@ CHAINS = {
         "subs": {
             "round_start": ("开轮记基线", True),
             "round_end": ("结账扣工资并写流水", True),
-            "score_gate": ("未过评分不结账（先评后结）", False),
+            "score_gate": ("未过评分不结账（先评后结）", True),
         },
     },
     "rotation": {

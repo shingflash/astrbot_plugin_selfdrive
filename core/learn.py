@@ -29,9 +29,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-import os  # SELFDRIVE_HOME
-HERE = Path(__file__).resolve().parent  # 代码目录
-SELF = Path(os.environ.get("SELFDRIVE_HOME") or HERE)  # 数据目录（可外置）
+from paths import SELF  # 路径口径统一在 paths.py（SELFDRIVE_HOME 可外置数据目录）
 WS = SELF.parent
 DATA = WS.parents[1]
 POOL = SELF / "goals_curiosity.json"
@@ -177,7 +175,7 @@ CURRICULUM: dict[str, list[tuple[str, str, list[str], int]]] = {
 }
 
 # 2026-11-17 主人要求：全量补专业，专业分类由主人另分。
-# 全量表在 self/curriculum_full.py（98 个专业类，纯文本 DSL，人可直接改）；
+# 全量表在 local/curriculum.json（公开版：curriculum.py 读取）（98 个专业类，纯文本 DSL，人可直接改）；
 # 这里保留上面精简表作兜底，载入失败就退回。
 try:
     from curriculum import CURRICULUM as _FULL_CURRICULUM

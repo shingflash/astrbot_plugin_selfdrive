@@ -29,9 +29,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-import os  # SELFDRIVE_HOME
-HERE = Path(__file__).resolve().parent  # 代码目录
-SELF = Path(os.environ.get("SELFDRIVE_HOME") or HERE)  # 数据目录（可外置）
+from paths import SELF  # 路径口径统一在 paths.py（SELFDRIVE_HOME 可外置数据目录）
 WS = SELF.parent
 DATA = WS.parents[1]                 # <data>
 POOL = SELF / "goals_curiosity.json"
@@ -74,7 +72,7 @@ FAMILY = {
 SKILL_DOMAINS = {
     "art": "美术", "music": "音乐", "screen-art": "影视", "equity": "量化", "quant": "量化",
     "qa-testing": "测试", "documents": "文本", "spreadsheets": "数据", "skill-creator": "工程",
-    "saturation": "模型", "bridge": "自动化",
+    "saturation": "模型", "dsh-bridge": "自动化",
 }
 
 
@@ -283,7 +281,7 @@ def make(dry: bool = False) -> int:
         return 0
 
     doc = load_pool()
-    live = live_inspiration(doc)
+    live = pending_inspiration(doc)
     if len(live) >= MAX_LIVE:
         print(f"[skip] 池里还有 {len(live)} 条未验证灵感，先消化再加")
         return 0
@@ -326,10 +324,36 @@ def live_inspiration(doc: dict) -> list[dict]:
             if isinstance(it, dict) and it.get("kind") == "inspiration"]
 
 
+_VER_RE = re.compile(r"验证\s+(insp_[0-9a-f]{6,})")
+
+
+def verified_ids() -> set:
+    """台账里已经写过「验证」的灵感 id —— 已消化，不算未验证。
+
+    2026-12-14 07:35 修：原来只数 kind=inspiration 的条数，验过的条目
+    会永久占住 MAX_LIVE 配额，make() 从此不再产出新灵感（池子恒为 0，
+    refill 每轮都打 inspiration+0）。
+    """
+    if not LEDGER.exists():
+        return set()
+    try:
+        txt = LEDGER.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return set()
+    return set(_VER_RE.findall(txt))
+
+
+def pending_inspiration(doc: dict) -> list:
+    """还没验证过的灵感（配额 MAX_LIVE 只算这一种）。"""
+    ver = verified_ids()
+    return [it for it in live_inspiration(doc) if str(it.get("id")) not in ver]
+
+
 def show() -> int:
     doc = load_pool()
-    live = live_inspiration(doc)
-    print(f"池内灵感 {len(live)} 条（上限 {MAX_LIVE}）：")
+    allx = live_inspiration(doc)
+    live = pending_inspiration(doc)
+    print(f"池内灵感 {len(live)} 条未验证（上限 {MAX_LIVE}）｜已验证未清 {len(allx) - len(live)} 条")
     for it in live:
         print(f"  - {it.get('id')} p={it.get('prob', '?')} {it.get('title')}")
     if LEDGER.exists():

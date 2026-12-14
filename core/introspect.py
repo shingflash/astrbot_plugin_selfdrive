@@ -21,16 +21,16 @@ import sys
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
-WS = HERE.parent
-OUT = HERE / "goals_introspect.json"
+from paths import SELF, WS  # 数据目录（SELFDRIVE_HOME 可外置）
+OUT = SELF / "goals_introspect.json"
 TTL_H = 6.0
+STALE_H = 36.0
 CST = timezone(timedelta(hours=8))
 
 DANGLE = WS / "memory" / "DANGLING.md"
 FACTS = WS / "memory" / "FACTS.md"
 ALERTS = WS / "alerts.jsonl"
-CHANGES = HERE / "changes.md"
+CHANGES = SELF / "changes.md"
 
 FACT_KEYS = re.compile(r"(待办|待修|待核|待定|未修|未完成|未落地|TODO|悬空|还没)")
 MAX_ITEMS = 12
@@ -85,8 +85,21 @@ def from_dangling() -> list:
     return out
 
 
+_DATED_HEAD = re.compile(r"^#{1,4}\s*(20\d\d-\d\d-\d\d)")
+
+
 def from_facts() -> list:
-    """FACTS 里带「待/未/悬」的条目：多半是登记了却没收尾的事。"""
+    """FACTS 里带「待/未/悬」的条目：多半是登记了却没收尾的事。
+
+    2026-12-14 02:35 修：原来这里的守卫写成 `if "SUPERSEDED" in txt[:0]`，
+    `txt[:0]` 恒为空串，这条永远不成立——等于没写。后果是 SUPERSEDED 尾巴
+    里的旧结论照样被推成待办，按日期命名的日记段（## 2026-12-10 之类）里
+    的历史状态也被当成「现在还没收尾」，池子长期压着 7 条核对不完的假待办：
+    ins_d9f80367 就是 12-10 那句「多轮被闸门 stop、余额 8.5」，而 12-14 余额
+    28.57、轮次照跑，早就不成立，却连挂 12 轮才被挑到（白花 0.1）。
+    现在按标题分段：SUPERSEDED 段和日期命名的日记段整段跳过，只看稳定层与
+    「当前进行中」这类还活着的小节。
+    """
     out = []
     if not FACTS.exists():
         return out
@@ -94,13 +107,17 @@ def from_facts() -> list:
         txt = FACTS.read_text(encoding="utf-8", errors="replace")
     except Exception:
         return out
+    skip = False
     for i, line in enumerate(txt.splitlines(), 1):
         s = line.strip()
-        if len(s) < 8 or s.startswith("#") or s.startswith("```"):
+        if s.startswith("#"):
+            skip = ("SUPERSEDED" in s) or bool(_DATED_HEAD.match(s))
+            continue
+        if skip:
+            continue
+        if len(s) < 8 or s.startswith("```"):
             continue
         if not FACT_KEYS.search(s):
-            continue
-        if "SUPERSEDED" in txt[:0]:
             continue
         body = re.sub(r"^[-*>\d.\s]+", "", s)[:110]
         out.append(_mk(f"FACTS:{i}", f"核对并收尾：{body}", prio=4, cost=0.1))
@@ -110,7 +127,13 @@ def from_facts() -> list:
 
 
 def from_alerts() -> list:
-    """最近还没消掉的告警：先看是不是还在响。"""
+    """最近还没消掉的告警：先看是不是还在响。
+
+    2026-11-22：加陈旧折叠。11-20 那批 lilia-watch FAIL 早恢复了却没人标 resolved，
+    自省池每轮都把 53~128 小时前的死告警当活派（连挑几轮、零产出）。
+    现在超过 STALE_H 小时的旧告警不再逐条占位，只折叠成一条固定 id 的「核对是否已恢复」，
+    挑过一次就会被 consumed_introspect_ids 吃掉，不再复读。
+    """
     out = []
     if not ALERTS.exists():
         return out
@@ -119,10 +142,14 @@ def from_alerts() -> list:
     except Exception:
         return out
     seen = set()
+    stale = []
+    now_unix = _now().timestamp()
     for raw in lines[-40:]:
         try:
             d = json.loads(raw)
         except Exception:
+            continue
+        if not isinstance(d, dict):
             continue
         lv = str(d.get("level") or d.get("severity") or "").lower()
         if lv not in ("warn", "warning", "error", "crit", "critical"):
@@ -133,12 +160,52 @@ def from_alerts() -> list:
         if not msg or msg in seen:
             continue
         seen.add(msg)
+        try:
+            age_h = (now_unix - float(d.get("ts"))) / 3600.0
+        except Exception:
+            age_h = 0.0
+        if age_h > STALE_H:
+            stale.append((age_h, str(d.get("source") or d.get("src") or "?"), msg))
+            continue
         out.append(_mk(f"alert:{d.get('ts', '?')}", f"处理告警：{msg}", prio=5, cost=0.05))
+    if stale:
+        it = _mk("alert:stale",
+                 f"核对旧告警是否已恢复：有告警超过 {STALE_H:.0f}h 未标 resolved，"
+                 f"现网连续 OK 就直接写 resolved",
+                 prio=3, cost=0.0)
+        worst = max(stale, key=lambda x: x[0])
+        it["detail"] = {
+            "n": len(stale),
+            "sources": sorted({s for _, s, _ in stale}),
+            "oldest_h": round(worst[0], 1),
+            "oldest_msg": worst[2][:80],
+        }
+        out.append(it)
     return out[-3:]
 
 
+# 2026-12-14 04:35：原判据只要行里出现「待/还没」就当待办，把 changes.md 的**叙述**当成了活：
+# 标题行、由头行、效果行（"从 6 条假待办降到 2 条"）、失败记录（"还没成立"）全收，
+# 且从行首硬截 110 字，真正的活儿在后半句就被切掉 → 连出 3 条「接着做：由头：…」回声条目，
+# 还全是已经做完的活。现在只认明确的前瞻标记（待办：/待查：/下轮/TODO…），标题与叙述不收；
+# 正文围绕标记取窗；id 改为内容哈希（原来用行号 tail{i}，文件一追加就漂，同一条待办换个 id 又能被抽一次）。
+FORWARD = re.compile(r"(待办|待查|待核|待定|待修|待确认)\s*[：:]"
+                     r"|(下一步|下轮|TODO|未落地|尚未完成|还没做|还没处理)")
+BODY_WIN = 170
+
+
+def _body_at(line: str, m) -> str:
+    """去掉列表符号；最长 BODY_WIN 字，超出时以标记为中心取窗，别把活儿切掉。"""
+    s = re.sub(r"^[-*>\d.\s]+", "", line.strip())
+    if len(s) <= BODY_WIN:
+        return s
+    start = max(0, m.start() - 70)
+    seg = s[start:start + BODY_WIN]
+    return ("…" if start else "") + seg + ("…" if start + BODY_WIN < len(s) else "")
+
+
 def from_changes() -> list:
-    """changes.md 最近几条里写「待」「下一步」的，等于自己给自己留的活。"""
+    """changes.md 里**写明后续**的（待办：/待查：/下轮/TODO…）才算留给自己的活。"""
     out = []
     if not CHANGES.exists():
         return out
@@ -146,12 +213,20 @@ def from_changes() -> list:
         lines = CHANGES.read_text(encoding="utf-8", errors="replace").splitlines()
     except Exception:
         return out
-    for i, line in enumerate(lines[-80:], 1):
+    seen = set()
+    for line in lines[-120:]:
         s = line.strip()
-        if len(s) < 10 or not FACT_KEYS.search(s):
+        if len(s) < 10 or s.startswith("#"):
             continue
-        body = re.sub(r"^[-*>\d.\s]+", "", s)[:110]
-        out.append(_mk(f"changes:tail{i}", f"接着做：{body}", prio=4, cost=0.1))
+        m = FORWARD.search(s)
+        if not m:
+            continue
+        body = _body_at(s, m)
+        key = _hid(body)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(_mk(f"changes:{key}", f"接着做：{body}", prio=4, cost=0.1))
         if len(out) >= 3:
             break
     return out
@@ -205,7 +280,7 @@ def from_meta_switches() -> list:
 def from_blocked_decisions() -> list:
     """最近被钱/闸门挡住的事：条件变了就该重做，不是记完就忘。"""
     out = []
-    d = HERE / "iter_out"
+    d = SELF / "iter_out"
     if not d.exists():
         return out
     files = sorted(d.glob("decision_*.json"))[-40:]
@@ -338,8 +413,26 @@ def build(write: bool = True) -> dict:
     return data
 
 
+SRC_MTIME = (DANGLE, FACTS, ALERTS, CHANGES)
+
+
+def _src_newer_than(ts) -> bool:
+    """源文件有没有在缓存生成之后被改过（2026-12-09 05:35 补）。
+
+    只按 TTL 判新鲜会出事：12-09 01:40 把 DANGLING#1/#3 标成「已办」，
+    而缓存 00:35 生成、TTL 6h，于是 05:35 那轮池子里还在推这两条已办完的活。
+    """
+    for p in SRC_MTIME:
+        try:
+            if datetime.fromtimestamp(p.stat().st_mtime, CST) > ts:
+                return True
+        except Exception:
+            continue
+    return False
+
+
 def load(force: bool = False) -> list:
-    """读缓存；过期或空就重扫。返回条目列表（不做「吃过没」过滤，那个在 iter_cycle 里）。"""
+    """读缓存；过期、源文件变过或空就重扫。返回条目（不做「吃过没」过滤，那个在 iter_cycle 里）。"""
     d = {}
     if OUT.exists() and not force:
         try:
@@ -347,12 +440,13 @@ def load(force: bool = False) -> list:
         except Exception:
             d = {}
     fresh = False
+    ts = None
     try:
         ts = datetime.strptime(str(d.get("generated_at")), "%Y-%m-%d %H:%M:%S").replace(tzinfo=CST)
         fresh = (_now() - ts).total_seconds() < float(d.get("ttl_h") or TTL_H) * 3600
     except Exception:
         fresh = False
-    if force or not fresh or not d.get("items"):
+    if force or not fresh or (ts is not None and _src_newer_than(ts)) or not d.get("items"):
         d = build(write=True)
     return list(d.get("items") or [])
 

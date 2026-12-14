@@ -40,8 +40,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 CST = timezone(timedelta(hours=8))
-HERE = Path(__file__).resolve().parent  # 代码目录
-SELF = Path(os.environ.get("SELFDRIVE_HOME") or HERE)  # 数据目录（可外置）
+from paths import SELF  # 路径口径统一在 paths.py（SELFDRIVE_HOME 可外置数据目录）
 WORK = SELF.parent
 ITER_OUT = SELF / "iter_out"
 LOG = SELF / "log.md"
@@ -434,6 +433,9 @@ def slim(apply: bool, keep_days: int = 14, keep_baks: int = 3, gen_days: int = 7
             old.append(f)  # 读不出来的一律当老的
     if old:
         batch = len(old)
+        # 体积必须在 unlink 之前算：2026-12-09 修，原来放在 apply 块后面，
+        # 真瘦身时文件已经 unlink 了，f.stat() 抛 FileNotFoundError，整个 slim 半途炸掉
+        sz = sum(f.stat().st_size for f in old)
         # 打包成一个目录形式冷存，避免几百次 zip 写
         if apply:
             COLD.mkdir(exist_ok=True)
@@ -445,7 +447,6 @@ def slim(apply: bool, keep_days: int = 14, keep_baks: int = 3, gen_days: int = 7
             with open(COLD / "INDEX.txt", "a", encoding="utf-8") as fi:
                 fi.write(f"{now().strftime('%Y%m%d_%H%M%S')}\t{zpath.name}\titer_out/*({batch}个)\t"
                          f"超 {keep_days} 天，已入总结\t\n")
-        sz = sum(f.stat().st_size for f in old)
         freed += sz
         log.append(f"  [冷存] iter_out 里 {batch} 个旧 decision  {mb(sz)}MB  (超 {keep_days} 天)")
 

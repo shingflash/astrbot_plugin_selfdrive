@@ -2,7 +2,7 @@
   "self_dir": {
     "type": "string",
     "default": "",
-    "description": "Absolute path of the directory containing iter_cycle.py (required)"
+    "description": "Directory containing iter_cycle.py. Empty = the bundled core/ directory"
   },
   "python": {
     "type": "string",
@@ -13,5 +13,10 @@
     "type": "int",
     "default": 120,
     "description": "Timeout in seconds for one iter_cycle.py run"
+  },
+  "data_dir": {
+    "type": "string",
+    "default": "",
+    "description": "Directory for runtime data (ledger, pools, switches). Empty = AstrBot plugin data dir"
   }
 }

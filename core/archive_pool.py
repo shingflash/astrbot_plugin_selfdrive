@@ -27,11 +27,11 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-import os  # SELFDRIVE_HOME
-HERE = Path(__file__).resolve().parent  # 代码目录
-SELF = Path(os.environ.get("SELFDRIVE_HOME") or HERE)  # 数据目录（可外置）
+from paths import SELF  # 路径口径统一在 paths.py（SELFDRIVE_HOME 可外置数据目录）
 ITER_OUT = SELF / "iter_out"
 ROUNDS = SELF / "jev" / "rounds.jsonl"
+
+from rounds_cache import rows as _rounds_rows  # 同一份 rounds.jsonl 一圈只解析一次（2.0.1）
 CHANGES = SELF / "changes.md"
 POLISH_AT = 10          # 单程序归档条目上限，超过就先精炼（主人 2026-11-17 定的口径）
 CST = timezone(timedelta(hours=8))
@@ -64,20 +64,7 @@ def decisions(day: str) -> list[dict]:
 
 def rounds(day: str) -> list[dict]:
     """当天 jev 抽样台账（给归档条目带上「被标几分」的证据）。"""
-    out = []
-    if not ROUNDS.exists():
-        return out
-    for line in ROUNDS.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            r = json.loads(line)
-        except Exception:
-            continue
-        if str(r.get("ts") or "").startswith(day):
-            out.append(r)
-    return out
+    return [r for r in _rounds_rows(ROUNDS) if str(r.get("ts") or "").startswith(day)]
 
 
 def _archive_marks(decs: list[dict]) -> list[str]:

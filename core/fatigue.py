@@ -36,12 +36,23 @@ APPEAR_CAP = 4       # 同一个 id 24h 内最多进候选表几次（主人 202
 SCOPE = ("inspiration",)  # 疲劳只管这几类（主人 2026-11-17 20:48：只在灵感轮次内实现）
 MAX_LINES = 600      # 只扫最近这么多行，rounds.jsonl 会越长越慢
 
+from rounds_cache import tail_rows as _tail_rows  # 同一份 rounds.jsonl 一圈只解析一次（2.0.1）
+
+
+_TS_MEMO: dict = {}   # strptime 一轮要跑上千次，同一个 ts 字符串只解析一次（2.0.1）
+
 
 def _parse_ts(ts) -> datetime.datetime | None:
+    s = str(ts)
+    if s in _TS_MEMO:
+        return _TS_MEMO[s]
     try:
-        return datetime.datetime.strptime(str(ts), "%Y-%m-%d %H:%M:%S").replace(tzinfo=CST)
+        d = datetime.datetime.strptime(s, "%Y-%m-%d %H:%M:%S").replace(tzinfo=CST)
     except Exception:
-        return None
+        d = None
+    if len(_TS_MEMO) < 8192:
+        _TS_MEMO[s] = d
+    return d
 
 
 def load_sets(path, hours: float = WINDOW_H, now: datetime.datetime | None = None) -> dict:
@@ -51,18 +62,7 @@ def load_sets(path, hours: float = WINDOW_H, now: datetime.datetime | None = Non
     out: dict[str, list[set]] = {}
     if not p.exists():
         return out
-    try:
-        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()[-MAX_LINES:]
-    except Exception:
-        return out
-    for ln in lines:
-        ln = ln.strip()
-        if not ln:
-            continue
-        try:
-            r = json.loads(ln)
-        except Exception:
-            continue
+    for r in _tail_rows(p, MAX_LINES):
         t = _parse_ts(r.get("ts"))
         if t is None or (now - t).total_seconds() > hours * 3600:
             continue
@@ -132,18 +132,7 @@ def load_appearances(path, hours: float = WINDOW_H,
     out: dict[str, int] = {}
     if not p.exists():
         return out
-    try:
-        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()[-MAX_LINES:]
-    except Exception:
-        return out
-    for ln in lines:
-        ln = ln.strip()
-        if not ln:
-            continue
-        try:
-            r = json.loads(ln)
-        except Exception:
-            continue
+    for r in _tail_rows(p, MAX_LINES):
         t = _parse_ts(r.get("ts"))
         if t is None or (now - t).total_seconds() > hours * 3600:
             continue

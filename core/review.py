@@ -20,7 +20,7 @@ from pathlib import Path
 import jev_calib as jc
 import jev_ledger as jl
 
-_SELF_DIR = Path(__file__).resolve().parent
+from paths import SELF as _SELF_DIR
 _CUR = None
 
 

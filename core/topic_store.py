@@ -30,9 +30,7 @@ import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-import os  # SELFDRIVE_HOME
-HERE = Path(__file__).resolve().parent  # 代码目录
-SELF = Path(os.environ.get("SELFDRIVE_HOME") or HERE)  # 数据目录（可外置）
+from paths import SELF  # 路径口径统一在 paths.py（SELFDRIVE_HOME 可外置数据目录）
 DB = SELF / "topic.db"
 CST = timezone(timedelta(hours=8))
 TTL_H = 48.0          # 热点 48h 就凉，过期不再出题
@@ -240,14 +238,15 @@ def pick(n: int = 6, kinds: tuple = ("hot",), ttl_h: float = TTL_H) -> list[dict
     """取 n 条 status=new 且没过期的候选。按 pri、score 排。"""
     init()
     cutoff = (datetime.now(CST) - timedelta(hours=ttl_h)).strftime("%Y-%m-%d %H:%M:%S")
-    q = ("SELECT dkey,title,url,source,kind,cat,pri,score,why,first_seen,n_src FROM topic"
-         " WHERE status='new' AND first_seen>=?")
+    q = ("SELECT t.dkey,t.title,t.url,t.source,t.kind,t.cat,t.pri,t.score,t.why,t.first_seen,t.n_src,"
+         " (SELECT MAX(r.ts_pub) FROM raw_item r WHERE r.dkey=t.dkey) AS ts_pub FROM topic t"
+         " WHERE t.status='new' AND t.first_seen>=?")
     args: list = [cutoff]
     if kinds:
         q += " AND kind IN (%s)" % ",".join("?" * len(kinds))
         args += list(kinds)
     # 排序：分类优先级 > 跨源共振 > 手填分 > 谁先来
-    q += " ORDER BY (pri*10 + n_src*6 + score) DESC, first_seen ASC LIMIT ?"
+    q += " ORDER BY (t.pri*10 + t.n_src*6 + t.score) DESC, t.first_seen ASC LIMIT ?"
     args.append(n)
     with _conn() as c:
         return [dict(r) for r in c.execute(q, args)]

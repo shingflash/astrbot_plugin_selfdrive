@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import email.utils
 import re
 import ssl
 import sys
@@ -27,9 +28,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-import os  # SELFDRIVE_HOME
-HERE = Path(__file__).resolve().parent  # 代码目录
-SELF = Path(os.environ.get("SELFDRIVE_HOME") or HERE)  # 数据目录（可外置）
+from paths import SELF  # 路径口径统一在 paths.py（SELFDRIVE_HOME 可外置数据目录）
 if str(SELF) not in sys.path:
     sys.path.insert(0, str(SELF))
 
@@ -42,6 +41,7 @@ TTL_H = 48.0          # 热点 48 小时就凉了，过期的候选别再占坑
 MAX_ITEMS = 6         # 一次抓取最多丢 6 条进候选池，别把池子灌满
 MAX_POOL_ITEMS = 12   # 池子总上限：热搜 6 条 + 刷视频等外部追加，超了按优先级砍
 POOL_SCAN = 200       # 从 topic.db 一次捞多少条候选给分类器筛（2026-11-17 建库后加）
+STALE_DAYS = 14.0     # 发布超过这么多天的旧文不当热点：官方博客 RSS 会把两个月的稿子当新条目灌进来
 TIMEOUT = 6.0
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
@@ -161,6 +161,61 @@ def banned(word: str) -> tuple[bool, str]:
     return False, ""
 
 
+# ---- 不是新闻的东西（2026-12-13 加）----
+# Ars 那条 "Ars is looking to hire a senior AI reporter—apply if that's you!"
+# 命中 "ai" 被分进「前沿科技」p5，读完才发现是自家招人公告，白占一轮。
+# 判据只认「招聘/公告」这种自指句式，不认 hiring/job 单字——
+# 像「AI 让初级岗位少 20%」这种带 hiring 的真新闻不能误杀。
+_NOT_NEWS = [
+    (re.compile(r"\bapply\s+(if|now|here|today|via)\b", re.I), "招聘公告"),
+    (re.compile(r"\blooking to hire\b", re.I), "招聘公告"),
+    (re.compile(r"\bjoin (our|the) team\b", re.I), "招聘公告"),
+    (re.compile(r"\bwe(?:'re| are)\s+(now\s+)?hir(e|ing)\b", re.I), "招聘公告"),
+    (re.compile(r"\b(job|career|position)s?\s+(opening|posting|vacanc)", re.I), "招聘公告"),
+    (re.compile(r"招聘|诚聘|急招|招人|招募|内推|校招|社招|岗位开放"), "招聘公告"),
+]
+# 媒体的自家公告栏目：Ars 的 /staff/ 专门放编辑部自己的消息（招人、改版、获奖），
+# 不是科技新闻。只列确认过的栏目，别拿域名一刀切。
+_SELF_ANNOUNCE = [("arstechnica.com", "/staff/")]
+
+
+def not_news(word: str, url: str = "") -> str:
+    """命中返回原因（按 noise 丢），否则返回空串。"""
+    for pat, why in _NOT_NEWS:
+        if pat.search(word or ""):
+            return why
+    low = (url or "").lower()
+    for host, path in _SELF_ANNOUNCE:
+        if host in low and path in low:
+            return "自家公告栏目"
+    return ""
+
+
+def _pub_age_days(ts_pub: str) -> float | None:
+    """把 ts_pub 解析成"距今多少天"。认不了就返回 None（缺日期一律放过，不误杀）。
+
+    RSS 给的是 RFC2822（Sun, 06 Dec 2026 16:00:00 +0000 或 EST），也有 ISO 的。
+    2026-12-07 实测 Coursera Blog 的稿子是两个月的，first_seen 却是刚抓的那天，
+    只看 first_seen 永远判不出新旧。
+    """
+    s = (ts_pub or "").strip()
+    if not s:
+        return None
+    dt = None
+    try:
+        dt = email.utils.parsedate_to_datetime(s)
+    except Exception:
+        try:
+            dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        except Exception:
+            return None
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - dt).total_seconds() / 86400.0
+
+
 def build(dry: bool = False) -> dict:
     words: list[dict] = []
     src_stat: dict[str, int] = {}
@@ -191,7 +246,8 @@ def build(dry: bool = False) -> dict:
         print(f"[warn] 取库失败: {e}")
     for i, r in enumerate(pool):
         words.append({"word": r["title"], "source": r["source"], "url": r["url"], "kind": r["kind"],
-                      "rank": i + 1, "dkey": r["dkey"], "n_src": int(r.get("n_src") or 1)})
+                      "rank": i + 1, "dkey": r["dkey"], "n_src": int(r.get("n_src") or 1),
+                      "ts_pub": r.get("ts_pub") or ""})
         src_stat[r["source"]] = src_stat.get(r["source"], 0) + 1
 
     # 4) 库空/没料 → 退回老路（B站 + 百度热搜），保证不会空手
@@ -209,8 +265,22 @@ def build(dry: bool = False) -> dict:
 
     seen: set[str] = set()
     items: list[dict] = []
-    dropped = {"ban": 0, "noise": 0, "dup": 0}
+    dropped = {"ban": 0, "noise": 0, "dup": 0, "stale": 0}
     drop_detail: list[str] = []
+
+    # 3.5) 发布太久的不当热点（2026-12-07 加）：官方博客 RSS 会把陈年旧稿当新条目灌进来，
+    #      first_seen 是抓取时间，看着新；真日期在 ts_pub 里。全被滤空就退回原样，宁可给旧文也不空池。
+    if words:
+        fresh = [w for w in words
+                 if (_pub_age_days(w.get("ts_pub")) or 0.0) <= STALE_DAYS]
+        if fresh:
+            stale_n = len(words) - len(fresh)
+            if stale_n:
+                dropped["stale"] = stale_n
+                for w in words:
+                    if w not in fresh and len(drop_detail) < 20:
+                        drop_detail.append(f"stale{STALE_DAYS:g}d:{str(w['word'])[:50]}")
+            words = fresh
     for w in words:
         word = w["word"]
         key = word.strip().lower()
@@ -223,6 +293,12 @@ def build(dry: bool = False) -> dict:
             dropped["ban"] += 1
             if len(drop_detail) < 20:
                 drop_detail.append(f"{why}:{word}")
+            continue
+        why_nn = not_news(word, str(w.get("url") or ""))
+        if why_nn:
+            dropped["noise"] += 1
+            if len(drop_detail) < 20:
+                drop_detail.append(f"{why_nn}:{word[:50]}")
             continue
         cat, pri = classify(word, int(w["rank"]), str(w.get("kind") or ""))
         if not cat:
@@ -383,6 +459,10 @@ def add_items(words, cat: str | None = None, url: str = "", source: str = "B站�
         is_ban, why = banned(word)
         if is_ban:
             skipped.append(f"{why}:{word}")
+            continue
+        why_nn = not_news(word, url)
+        if why_nn:
+            skipped.append(f"{why_nn}:{word}")
             continue
         if any(str(it.get("keyword", "")).strip().lower() == word.lower() for it in items):
             skipped.append(f"dup:{word}")
